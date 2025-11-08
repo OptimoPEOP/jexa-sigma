@@ -1,0 +1,122 @@
+#!/bin/bash
+# ===========================================
+#  Jexactyl Auto Installer for Ubuntu 22.04
+#  Made by OptimoPlays
+# ===========================================
+
+# Colors
+GREEN="\033[0;32m"
+RED="\033[0;31m"
+RESET="\033[0m"
+
+clear
+echo -e "${GREEN}==========================================="
+echo "     Jexactyl Auto Installer (Ubuntu 22.04)"
+echo "           Made by OptimoPlays"
+echo -e "===========================================${RESET}"
+
+# Root check
+if [ "$EUID" -ne 0 ]; then
+  echo -e "${RED}Please run as root.${RESET}"
+  exit 1
+fi
+
+# Ask for details
+read -p "Enter your Panel URL (e.g. panel.example.com): " PANEL_URL
+read -p "Enter Admin First Name: " ADMIN_FNAME
+read -p "Enter Admin Last Name: " ADMIN_LNAME
+read -p "Enter Admin Email: " ADMIN_EMAIL
+read -s -p "Enter Admin Password: " ADMIN_PASS
+echo
+
+# Update & install dependencies
+apt update -y && apt upgrade -y
+apt install -y curl tar unzip git redis-server nginx mariadb-server php8.1 php8.1-{cli,gd,mysql,mbstring,bcmath,xml,fpm,curl,zip}
+
+# Install Composer
+curl -sS https://getcomposer.org/installer | php
+mv composer.phar /usr/local/bin/composer
+
+# Install Node.js 16
+curl -fsSL https://deb.nodesource.com/setup_16.x | bash -
+apt install -y nodejs
+
+# Setup Database
+MYSQL_PASS=$(openssl rand -base64 18)
+mysql -u root <<MYSQL_SCRIPT
+CREATE DATABASE jexactyl;
+CREATE USER 'jexactyl'@'127.0.0.1' IDENTIFIED BY '${MYSQL_PASS}';
+GRANT ALL PRIVILEGES ON jexactyl.* TO 'jexactyl'@'127.0.0.1' WITH GRANT OPTION;
+FLUSH PRIVILEGES;
+MYSQL_SCRIPT
+
+# Download Jexactyl
+mkdir -p /var/www/jexactyl
+cd /var/www/jexactyl
+curl -Lo panel.tar.gz https://github.com/jexactyl/jexactyl/releases/latest/download/panel.tar.gz
+tar -xzvf panel.tar.gz
+chmod -R 755 storage/* bootstrap/cache
+
+# Install Jexactyl
+cp .env.example .env
+composer install --no-dev --optimize-autoloader
+php artisan key:generate --force
+
+# Configure environment
+sed -i "s|APP_URL=.*|APP_URL=https://${PANEL_URL}|g" .env
+sed -i "s|DB_DATABASE=.*|DB_DATABASE=jexactyl|g" .env
+sed -i "s|DB_USERNAME=.*|DB_USERNAME=jexactyl|g" .env
+sed -i "s|DB_PASSWORD=.*|DB_PASSWORD=${MYSQL_PASS}|g" .env
+
+php artisan migrate --seed --force
+
+# Create admin user
+php artisan p:user:make --email="$ADMIN_EMAIL" --username="$ADMIN_FNAME" --name="$ADMIN_FNAME $ADMIN_LNAME" --password="$ADMIN_PASS" --admin=1
+
+# Build frontend
+npm install && npm run build
+
+# Set permissions
+chown -R www-data:www-data /var/www/jexactyl
+
+# Configure Nginx
+cat <<EOF >/etc/nginx/sites-available/jexactyl.conf
+server {
+    listen 80;
+    server_name ${PANEL_URL};
+
+    root /var/www/jexactyl/public;
+    index index.php;
+
+    access_log /var/log/nginx/jexactyl.access.log;
+    error_log /var/log/nginx/jexactyl.error.log;
+
+    location / {
+        try_files \$uri \$uri/ /index.php?\$query_string;
+    }
+
+    location ~ \.php\$ {
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass unix:/run/php/php8.1-fpm.sock;
+        fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
+        include fastcgi_params;
+    }
+}
+EOF
+
+ln -s /etc/nginx/sites-available/jexactyl.conf /etc/nginx/sites-enabled/
+nginx -t && systemctl restart nginx
+
+# Enable services
+systemctl enable --now nginx redis-server mariadb php8.1-fpm
+
+clear
+echo -e "${GREEN}==========================================="
+echo "✅ Jexactyl installation completed!"
+echo "🌐 Panel URL: https://${PANEL_URL}"
+echo "👤 Admin: ${ADMIN_EMAIL}"
+echo "🔑 Password: ${ADMIN_PASS}"
+echo "📦 Database Password: ${MYSQL_PASS}"
+echo "==========================================="
+echo "Made by OptimoPlays ❤️"
+echo -e "===========================================${RESET}"
